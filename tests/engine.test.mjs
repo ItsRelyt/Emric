@@ -20,7 +20,7 @@ const ctx = vm.createContext({
 });
 vm.runInContext(
   regions.join('\n;\n') +
-  '\n;globalThis.__api = { parseGoal, parseGoalTime, goalDistanceKm, goalTimeSec, goalSpec, goalSummary, fmtGoalTime, fmtDistKm, buildPlan, enforceDays, goalAssessment, goalProjection, cleanProfile, cleanAthlete, migrateGoal, phaseMap, weekBounds, planLen, dayLabel, addDays };',
+  '\n;globalThis.__api = { parseGoal, parseGoalTime, goalDistanceKm, goalTimeSec, goalSpec, goalSummary, goalFields, fmtGoalTime, fmtDistKm, buildPlan, enforceDays, goalAssessment, goalProjection, cleanProfile, cleanAthlete, migrateGoal, phaseMap, weekBounds, planLen, dayLabel, addDays };',
   ctx,
 );
 const api = ctx.__api;
@@ -111,6 +111,43 @@ test('structured goal wins and old free-text profiles migrate on load', () => {
   assert.equal(old.goalD, 5); assert.equal(old.goalSec, 1500);
   const marathon = api.cleanProfile({ goal: 'marathon 3:30' });
   assert.deepEqual(plain(api.goalSpec(marathon)), { D: 42.195, sec: 12600 });
+});
+
+// Settings keeps a picked goal distance before a target time is typed, and the next repaint (sync, reload,
+// reopening Settings) must not drop it back to "No goal".
+test('a goal distance picked on its own is kept until a target time is added', () => {
+  const plain = (o) => JSON.parse(JSON.stringify(o));
+  const picked = api.cleanProfile({ goalD: 10, goalSec: null, goal: '' });
+  assert.equal(picked.goalD, 10);
+  assert.equal(api.goalSpec(picked), null);                          // no target time yet: no paced goal to assess
+  assert.match(api.goalSummary(picked, TODAY), /10K goal · add a target time/);
+  assert.equal(api.migrateGoal(picked).goalD, 10);                   // load/sync migration must not drop it
+  const withTime = api.cleanProfile({ ...picked, goalSec: 2700 });
+  assert.deepEqual(plain(api.goalSpec(withTime)), { D: 10, sec: 2700 });
+  // A picked distance outranks a free-text alias that still describes an older goal.
+  const alias = api.cleanProfile({ goalD: 10, goalSec: null, goal: '5K in 25:00' });
+  assert.equal(api.goalSpec(alias), null);
+});
+
+test('goalFields stores a distance alone, adds the time, and clears the goal on "No goal"', () => {
+  const plain = (o) => JSON.parse(JSON.stringify(o));
+  const f = (o) => plain(api.goalFields(o));
+  assert.deepEqual(f({ sel: '10', timeText: '', alias: '', prev: {} }), { goalD: 10, goalSec: null, goal: '' });
+  assert.deepEqual(f({ sel: '10', timeText: '45:00', alias: '', prev: { goalD: 10, goalSec: null } }), { goalD: 10, goalSec: 2700, goal: '10K in 45:00' });
+  assert.deepEqual(f({ sel: 'custom', customKm: '15', timeText: '1:10:00', alias: '', prev: {} }), { goalD: 15, goalSec: 4200, goal: '15 km in 1:10:00' });
+  // "Other distance…" while the km box is still empty keeps the goal that was already there.
+  assert.deepEqual(f({ sel: 'custom', customKm: '', alias: '', prev: { goalD: 5, goalSec: 1500, goal: '5K in 25:00' } }), { goalD: 5, goalSec: 1500, goal: '5K in 25:00' });
+  // The app's own composed alias never revives the previous distance or time.
+  const auto = { goalD: 5, goalSec: 1500, goal: '5K in 25:00' };
+  assert.deepEqual(f({ sel: '42.195', timeText: '25:00', alias: '5K in 25:00', prev: auto }), { goalD: 42.195, goalSec: null, goal: '' });
+  assert.deepEqual(f({ sel: '', timeText: '25:00', alias: '5K in 25:00', prev: auto }), { goalD: null, goalSec: null, goal: '' });
+  // A goal description the athlete typed themselves goes with the goal; their own non-goal note stays.
+  assert.deepEqual(f({ sel: '', timeText: '', alias: 'Gold Coast sub-45 10K', prev: { goalD: 10, goalSec: 2700, goal: 'Gold Coast sub-45 10K' } }), { goalD: null, goalSec: null, goal: '' });
+  assert.deepEqual(f({ sel: '', timeText: '', alias: 'just enjoy running', prev: { goalD: 10, goalSec: 2700, goal: 'just enjoy running' } }), { goalD: null, goalSec: null, goal: 'just enjoy running' });
+  // An alias the athlete wrote is kept when they change the structured fields.
+  assert.deepEqual(f({ sel: '10', timeText: '45:00', alias: 'Gold Coast sub-45 10K', prev: {} }), { goalD: 10, goalSec: 2700, goal: 'Gold Coast sub-45 10K' });
+  // An unreadable target time leaves the distance in place.
+  assert.deepEqual(f({ sel: '5', timeText: 'soon', alias: '', prev: {} }), { goalD: 5, goalSec: null, goal: '' });
 });
 
 test('goalAssessment judges a goal from the athlete\'s real runs', () => {

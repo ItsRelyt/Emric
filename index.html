@@ -1454,7 +1454,7 @@ const cleanProfile = (p) => {
 };
 // Older profiles stored only free-text goals: derive the structured goal once on load so goal work switches on for them.
 const migrateGoal = (prof) => {
-  if (!prof || (prof.goalD && prof.goalSec)) return prof;
+  if (!prof || prof.goalD) return prof;   // a picked distance is the athlete's choice, even before a time is typed
   const g = prof.goal ? parseGoal(prof.goal || '', null) : null;
   return g ? cleanProfile({ ...prof, goalD: g.D, goalSec: g.sec }) : prof;
 };
@@ -3633,9 +3633,15 @@ function maybeRefresh() {
   lastTry = Date.now(); refreshDay();
 }
 function dailyTick() { if (busy) return; restoreCoach(); maybeRefresh(); maybeAdaptMissed(); }
-function scheduleMidnight() { const ms = new Date().setHours(24, 0, 5, 0) - Date.now(); setTimeout(() => { dailyTick(); renderDash(); scheduleMidnight(); }, Math.max(ms, 60000)); }
-// Coming back to the app must not re-plan: only roll the existing plan forward on the new day. The AI daily refresh runs on the midnight timer, not on return.
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && !busy) restoreCoach(); });
+// The day changed (midnight timer, or the app coming back the next morning): roll the plan, run the daily
+// refresh and missed-day adaptation once per new day. A phone that slept through midnight catches up here.
+let tickDay = '';
+function dayRoll() {
+  const t = todayStr();
+  if (t === tickDay || busy) return false;
+  tickDay = t; dailyTick(); renderDash(); return true;
+}
+function scheduleMidnight() { if (!tickDay) tickDay = todayStr(); const ms = new Date().setHours(24, 0, 5, 0) - Date.now(); setTimeout(() => { dayRoll(); scheduleMidnight(); }, Math.max(ms, 60000)); }
 
 /* ---------- coach chat ---------- */
 const CHAT_CAP = 120;   // messages kept locally for the transcript
@@ -3847,12 +3853,30 @@ function parseGoalTime(text, D) {
 function goalSpec(prof) {
   if (!prof) return null;
   const D = prof.goalD, sec = prof.goalSec;
-  if (D && sec && sec / D >= 110 && sec / D <= 900) return { D: +D, sec: Math.round(sec) };
-  return prof.goal ? parseGoal(prof.goal, D || null) : null;
+  if (D) return sec && sec / D >= 110 && sec / D <= 900 ? { D: +D, sec: Math.round(sec) } : null;   // a picked distance wins over the free-text alias
+  return prof.goal ? parseGoal(prof.goal, null) : null;
+}
+// What a Settings edit should store: a picked distance sticks on its own, the target time is kept once it parses,
+// and an alias the app composed itself is replaced or cleared rather than left to resurrect an older goal.
+function goalFields(f) {
+  const sel = String((f && f.sel) || ''), dist = sel === 'custom' ? nOrNull(f.customKm) : nOrNull(sel);
+  const timeText = String((f && f.timeText) || '').trim(), alias = String((f && f.alias) || '').trim();
+  const prev = (f && f.prev) || {}, wrote = prev.goalD && prev.goalSec ? `${fmtDistKm(prev.goalD)} in ${fmtGoalTime(prev.goalSec)}` : '';
+  const own = alias && alias !== wrote;   // typed by the athlete, not composed by the app
+  if (dist) {
+    const sec = timeText ? parseGoalTime(timeText, dist) : null;
+    return { goalD: Math.round(dist * 10000) / 10000, goalSec: sec, goal: own ? alias : sec ? `${fmtDistKm(dist)} in ${fmtGoalTime(sec)}` : '' };
+  }
+  if (sel === 'custom') return { goalD: prev.goalD ?? null, goalSec: prev.goalSec ?? null, goal: prev.goal || '' };   // "Other distance…" while the km box is still empty
+  // "No goal" means no goal: the distance, the time and the alias that described it all go.
+  return { goalD: null, goalSec: null, goal: own && !parseGoal(alias, null) ? alias : '' };
 }
 function goalSummary(prof, today) {
   const g = goalSpec(prof);
-  if (!g) return prof && prof.goal ? 'Goal not read yet: include a distance and a time, like "5K under 25 minutes".' : '';
+  if (!g) {
+    if (prof && prof.goalD) return `${fmtDistKm(prof.goalD)} goal · add a target time for goal-pace work and a race-day target`;
+    return prof && prof.goal ? 'Goal not read yet: include a distance and a time, like "5K under 25 minutes".' : '';
+  }
   const p = [fmtDistKm(g.D), `target ${fmtGoalTime(g.sec)}`];
   if (prof.date) { const d = dn(prof.date) - dn(today); p.push(d > 0 ? `${d} day${d === 1 ? '' : 's'} to go` : d === 0 ? 'goal day is today' : 'goal date has passed'); }
   return p.join(' · ');
@@ -3916,11 +3940,11 @@ function renderProgress() {
   let goal = '';
   if (profile.goal || profile.goalD) {
     const g = P.goal, dtg = profile.date ? dn(profile.date) - dn(today) : null, left = dtg === null ? '' : dtg < 0 ? ' Goal date has passed.' : dtg === 0 ? ' Goal day is today.' : ` ${dtg} days to go.`;
-    const gLabel = g ? `${fmtDistKm(g.D)} · target ${fmtGoalTime(g.sec)}` : esc(profile.goal);
+    const gLabel = g ? `${fmtDistKm(g.D)} · target ${fmtGoalTime(g.sec)}` : esc(profile.goal || (profile.goalD ? fmtDistKm(profile.goalD) : ''));
     // On-track verdict: projected time on goal date vs the stated goal (3% tolerance for a good block).
     const verdict = g && g.proj != null ? (g.proj <= g.sec ? `<p class="sm" style="margin:0">On track. Projected about ${T(g.proj)} on your goal date.</p>` : g.proj <= g.sec * 1.03 ? `<p class="sm" style="margin:0">Close. Projected about ${T(g.proj)} on your goal date — a strong final block could get you to ${T(g.sec)}.</p>` : `<p class="sm" style="margin:0">Ambitious: projected about ${T(g.proj)} on your goal date. Ask your coach for a realistic target or an aggressive plan toward ${T(g.sec)}.</p>`) : '';
     if (g && g.now) { const pct = Math.min(100, Math.round((g.sec / g.now) * 100)); goal = `<section class="px stack"><h2>Goal</h2><p style="margin:0">${esc(gLabel)}</p><div class="meter" role="img" aria-label="${pct} percent of the way to your goal"><i style="width:${pct}%"></i></div><p class="sm mute" style="margin:0">Now about ${T(g.now)} for ${esc(fmtDistKm(g.D))}, goal ${T(g.sec)}.${left}</p>${verdict}</section>`; }
-    else goal = `<section class="px stack"><h2>Goal</h2><p style="margin:0">${esc(gLabel || profile.goal)}</p><p class="sm mute" style="margin:0">${g ? 'Not enough recent runs of this length to estimate your time yet.' : 'Goal not read yet: include a distance and a time, like "5K under 25 minutes".'}${left}</p></section>`;
+    else goal = `<section class="px stack"><h2>Goal</h2><p style="margin:0">${esc(gLabel || profile.goal)}</p><p class="sm mute" style="margin:0">${g ? 'Not enough recent runs of this length to estimate your time yet.' : profile.goalD ? 'Add a target time to see whether you are on track.' : 'Goal not read yet: include a distance and a time, like "5K under 25 minutes".'}${left}</p></section>`;
   }
   const pbRow = (D) => { const b = P.pbs.find((x) => x.D === D).b; return b ? `<dt>Best ${D}K</dt><dd>${T(b.s)} <span class="mute xs">${esc(b.date)}${Math.abs(b.km - D) > 0.3 ? `, from a ${esc(fmtKm(b.km))} run` : ''}</span></dd>` : `<dt>Best ${D}K</dt><dd class="mute">Not yet</dd>`; };
   el.innerHTML = `<section class="px stack"><h2>Estimated 5K</h2>${chart}<p class="sm mute" style="margin:0">${esc(trend)} Based on your best run of ${esc(fmtKm(3))} or more each week.</p></section>${goal}<section class="px stack"><h2>Average pace</h2><p class="sm mute" style="margin:0">${esc(ptrend)}</p></section><section class="px stack"><h2>Personal bests</h2><dl>${pbRow(3)}${pbRow(5)}${pbRow(10)}<dt>Longest run</dt><dd>${P.longest ? `${esc(fmtKm(P.longest.km))} <span class="mute xs">${esc(P.longest.date)}</span>` : '–'}</dd><dt>Biggest week</dt><dd>${P.bestWeek ? `${esc(fmtKm(P.bestWeek.km))} <span class="mute xs">week of ${esc(P.bestWeek.start)}</span>` : '–'}</dd></dl><p class="sm mute" style="margin:0">Bests are scaled from your runs of about that distance, so they are estimates.</p></section><section class="px stack"><h2>Totals and consistency</h2><dl><dt>This month</dt><dd>${fmtKm(P.totals.month)}</dd><dt>This year</dt><dd>${fmtKm(P.totals.year)}</dd><dt>All time</dt><dd>${fmtKm(P.totals.all)} in ${P.totals.runs} runs</dd><dt>Active weeks</dt><dd>${P.active} of the last 12 <span class="mute xs">(${P.goalN}+ workouts a week)</span></dd>${P.adherence && P.adherence.total ? `<dt>Plan followed</dt><dd>${P.adherence.done} of ${P.adherence.total} days <span class="mute xs">(last 2 weeks)</span></dd>` : ''}</dl></section>`;
@@ -4090,6 +4114,7 @@ $('#feel').onclick = (e) => {
   if (coachLast && coachLast.data && safetyCheck('')) renderResults(coachLast.data);
 };
 function goalInputs(prof) { const g = goalSpec(prof); return { D: prof.goalD || (g ? g.D : null), sec: prof.goalSec || (g ? g.sec : null) }; }
+let goalCustomPending = false;   // "Other distance…" is picked but the km box is still empty, so no distance is stored yet
 function renderGoalFeed() {
   const el = $('#goalfeed'); if (!el) return;
   const has = !!(profile.goal || profile.goalD);
@@ -4098,17 +4123,21 @@ function renderGoalFeed() {
   el.style.color = /not read/.test(txt) ? '#b4412f' : '#2f7d52';
 }
 function fillProfile() {
-  const g = goalInputs(profile), selD = g.D && [5, 10, 21.0975, 42.195].some((x) => Math.abs(x - g.D) < 0.05) ? [5, 10, 21.0975, 42.195].find((x) => Math.abs(x - g.D) < 0.05) + '' : g.D ? 'custom' : '';
-  $('#pgoal').value = profile.goal; $('#pdate').value = profile.date; $('#pdays').value = String(profile.days); $('#plong').value = profile.longDay; $('#pmode').value = profile.mode; $('#pspan').value = profile.span;
+  const g = goalInputs(profile);
+  const known = g.D && [5, 10, 21.0975, 42.195].find((x) => Math.abs(x - g.D) < 0.05);
+  const selD = goalCustomPending ? 'custom' : known ? known + '' : g.D ? 'custom' : '';
+  // A sync or a background refresh repaints Settings at any moment: never overwrite the control being typed in.
+  const put = (sel, v) => { const el = $(sel); if (el && el !== document.activeElement) el.value = v; };
+  put('#pgoal', profile.goal); put('#pdate', profile.date); put('#pdays', String(profile.days)); put('#plong', profile.longDay); put('#pmode', profile.mode); put('#pspan', profile.span);
   if ($('#pgoald')) {
-    $('#pgoald').value = selD; $('#pgoalckm').value = selD === 'custom' ? String(g.D) : ''; $('#pgoalckm').value = selD === 'custom' ? String(Math.round((+g.D || 0) * 100) / 100) : '';
-    $('#pgoalsec').value = g.sec ? fmtGoalTime(g.sec) : ''; $('#pgoalcustomwrap').hidden = selD !== 'custom';
-    const ts = $('#ptimesessions'); if (ts) ts.checked = profile.sessionStyle === 'time';
+    put('#pgoald', selD); put('#pgoalckm', selD === 'custom' && g.D ? String(Math.round((+g.D || 0) * 100) / 100) : '');
+    put('#pgoalsec', g.sec ? fmtGoalTime(g.sec) : ''); $('#pgoalcustomwrap').hidden = selD !== 'custom';
+    const ts = $('#ptimesessions'); if (ts && ts !== document.activeElement) ts.checked = profile.sessionStyle === 'time';
   }
   const a = profile.athlete || {};
   if ($('#athexp')) {
-    $('#athexp').value = a.exp || ''; $('#athkm').value = a.weeklyKm ?? ''; $('#athinj').value = a.injuries || ''; $('#athcon').value = a.constraints || '';
-    $('#athmaxhr').value = a.maxHr ?? ''; $('#athresthr').value = a.restHr ?? ''; $('#athrace').value = a.race || '';
+    put('#athexp', a.exp || ''); put('#athkm', a.weeklyKm ?? ''); put('#athinj', a.injuries || ''); put('#athcon', a.constraints || '');
+    put('#athmaxhr', a.maxHr ?? ''); put('#athresthr', a.restHr ?? ''); put('#athrace', a.race || '');
   }
   document.querySelectorAll('#poff .chip').forEach((c) => c.setAttribute('aria-pressed', String(profile.off.includes(c.dataset.off))));
   renderGoalFeed(); renderModes();
@@ -4128,25 +4157,24 @@ function syncGoalFromInputs() {
   const D = distSel === 'custom' ? nOrNull($('#pgoalckm').value) : nOrNull(distSel);
   const timeStr = $('#pgoalsec').value.trim();
   const sec = timeStr ? parseGoalTime(timeStr, D) : null;
-  if (D && sec) $('#pgoal').value = `${fmtDistKm(D)} in ${fmtGoalTime(sec)}`;
+  const wrote = profile.goalD && profile.goalSec ? `${fmtDistKm(profile.goalD)} in ${fmtGoalTime(profile.goalSec)}` : '', cur = $('#pgoal').value.trim();
+  if (D && sec && (!cur || cur === wrote)) $('#pgoal').value = `${fmtDistKm(D)} in ${fmtGoalTime(sec)}`;   // never overwrite an alias the athlete wrote
 }
 const saveProfile = () => {
-  const distSel = $('#pgoald') ? $('#pgoald').value : '';
-  const Dsel = distSel === 'custom' ? nOrNull($('#pgoalckm').value) : nOrNull(distSel);
-  const timeStr = $('#pgoalsec') ? $('#pgoalsec').value.trim() : '';
-  const txt = $('#pgoal').value;
-  const typed = txt ? parseGoal(txt, Dsel || null) : null;
-  let goalD = null, goalSec = null;
-  if (Dsel && timeStr) { const sec = parseGoalTime(timeStr, Dsel); if (sec) { goalD = +Dsel; goalSec = sec; } }
-  if (!goalD && typed) { goalD = typed.D; goalSec = typed.sec; }
+  const sel = $('#pgoald') ? $('#pgoald').value : '';
+  const gf = goalFields({
+    sel, customKm: $('#pgoalckm') ? $('#pgoalckm').value : '', timeText: $('#pgoalsec') ? $('#pgoalsec').value : '',
+    alias: $('#pgoal').value, prev: { goalD: profile.goalD, goalSec: profile.goalSec, goal: profile.goal },
+  });
+  goalCustomPending = sel === 'custom' && !nOrNull($('#pgoalckm') ? $('#pgoalckm').value : '');
   const a = profile.athlete || {};
   const athlete = {
     ...a,
     ...($('#athexp') ? { exp: $('#athexp').value || a.exp, weeklyKm: $('#athkm').value === '' ? null : nOrNull($('#athkm').value), injuries: $('#athinj').value.slice(0, 300), constraints: $('#athcon').value.slice(0, 300), race: $('#athrace').value.slice(0, 120), maxHr: nOrNull($('#athmaxhr').value), restHr: nOrNull($('#athresthr').value) } : {}),
   };
   profile = cleanProfile({
-    ...profile, at: Date.now(), goal: txt || (goalD && goalSec ? `${fmtDistKm(goalD)} in ${fmtGoalTime(goalSec)}` : profile.goal), date: $('#pdate').value,
-    goalD: goalD || profile.goalD, goalSec: goalSec || (goalD ? null : profile.goalSec), days: $('#pdays').value, longDay: $('#plong').value, mode: $('#pmode').value,
+    ...profile, at: Date.now(), goal: gf.goal, date: $('#pdate').value,
+    goalD: gf.goalD, goalSec: gf.goalSec, days: $('#pdays').value, longDay: $('#plong').value, mode: $('#pmode').value,
     span: profile.span, asked: profile.asked, off: [...document.querySelectorAll('#poff .chip[aria-pressed=true]')].map((c) => c.dataset.off),
     sessionStyle: $('#ptimesessions') && $('#ptimesessions').checked ? 'time' : 'dist', athlete,
   });
@@ -4669,7 +4697,7 @@ function startRealtime() {
   try { rt = client.channel('pp-' + rtUid).on('postgres_changes', { event: '*', schema: 'public', table: 'emric_user_data', filter: 'user_id=eq.' + rtUid }, () => { if (!syncing) { clearTimeout(rtT); rtT = setTimeout(() => syncNow(), 400); } }).subscribe(); } catch {}
 }
 function stopRealtime() { try { if (rt) getSupabaseClient().removeChannel(rt); } catch {} rt = null; rtUid = ''; }
-setInterval(() => { if (document.visibilityState !== 'visible') return; setPill(); if (currentUser && !syncing) syncNow(); }, 45000);
+setInterval(() => { if (document.visibilityState !== 'visible') return; setPill(); dayRoll(); if (currentUser && !syncing) syncNow(); }, 45000);
 
 // Leaving the page with unsent changes: a best-effort save (they are also kept on this device and sent next time).
 function flushNow() {
@@ -4678,7 +4706,6 @@ function flushNow() {
   try { fetch(`${url}/rest/v1/emric_user_data?user_id=eq.${currentUser.id}&updated_at=eq.${encodeURIComponent(lastVer)}`, { method: 'PATCH', keepalive: true, headers: { apikey: key, Authorization: 'Bearer ' + sessionToken, 'Content-Type': 'application/json', Prefer: 'return=minimal' }, body: JSON.stringify({ data: snapshot(), updated_at: new Date().toISOString() }) }).catch(() => {}); } catch {}
 }
 addEventListener('pagehide', flushNow);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushNow(); });
 let noteT = null;
 $('#note').addEventListener('input', () => { clearTimeout(noteT); noteT = setTimeout(() => setPref('feel', { day: todayStr(), f: feeling, note: $('#note').value }), 800); });
 addEventListener('offline', setPill);
@@ -4701,7 +4728,14 @@ $('#sbtest').onclick = async () => {
   }
 };
 
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(); });
+// One place for leaving and returning: flush unsent changes on the way out; on the way back sync, and catch
+// up on a day that changed while the app was closed or asleep.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') { flushNow(); return; }
+  if (document.visibilityState !== 'visible') return;
+  syncNow();
+  if (!dayRoll() && !busy) restoreCoach();   // the day rolled: dayRoll already rolled and refreshed the plan
+});
 addEventListener('online', () => syncNow());
 
 /* ---------- motion helpers: ripples, confetti, sprite hop, number count-up ---------- */
