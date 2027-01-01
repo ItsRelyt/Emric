@@ -1321,6 +1321,7 @@ document.addEventListener('click', (e) => { if (isMobile() && $('#tools').classL
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('#tools').classList.contains('open')) { closeMenu(); $('#menu').focus(); } });
 
 /* ---------- CSV / JSON ---------- */
+/*@pipe*/
 function parseCSV(text) {
   text = text.replace(/^\uFEFF/, '');
   const rows = []; let row = [], f = '', q = false;
@@ -1338,6 +1339,7 @@ function parseCSV(text) {
   if (!head) return [];
   return body.map((r) => Object.fromEntries(head.map((h, i) => [h.trim(), (r[i] ?? '').trim()])));
 }
+/*@endpipe*/
 const ALIAS = {
   date: ['date', 'startdate', 'activitydate', 'day'], type: ['activitytype', 'type', 'sport', 'workouttype'],
   title: ['title', 'name', 'activityname'], km: ['distance', 'distancekm', 'km'], mi: ['distancemi', 'miles'],
@@ -1387,10 +1389,10 @@ function normalizeRaw(o) {
   const k = Object.fromEntries(Object.entries(o).map(([a, b]) => [a.toLowerCase().replace(/[^a-z0-9]/g, ''), b]));
   const g = (n) => { for (const a of ALIAS[n]) if (k[a] !== undefined && k[a] !== '' && k[a] !== null) return k[a]; };
   const date = toDate(g('date')); if (!date) return null;
-  const km = g('km') !== undefined ? +g('km') : g('mi') !== undefined ? +g('mi') * 1.609344 : 0;
+  const km = g('km') !== undefined ? (qtyKm(g('km')) ?? 0) : g('mi') !== undefined ? (qtyMi(g('mi')) ?? 0) : 0;
   const sec = toSec(g('sec'));
   const pace = km > 0 && sec > 0 ? sec / km : parsePace(g('pace'));
-  return { id: uid(), date, type: String(g('type') || 'Run'), title: String(g('title') || 'Workout'), km: +(km || 0).toFixed(2), sec, pace: pace || null, hr: num(g('hr')), elev: num(g('elev')), notes: String(g('notes') || ''), effort: parseEffort(g('effort')), rpe: cleanRpe(g('rpe')), feel: cleanFeel(g('feel')) };
+  return { id: uid(), date, type: String(g('type') || 'Run'), title: String(g('title') || 'Workout'), km: +(km || 0).toFixed(2), sec, pace: pace || null, hr: num(g('hr')), elev: qtyMetres(g('elev')), notes: String(g('notes') || ''), effort: parseEffort(g('effort')), rpe: cleanRpe(g('rpe')), feel: cleanFeel(g('feel')) };
 }
 // A workout's id is its content (date|type|km|sec), so the same workout imported on two devices is the same record.
 const wid = (w) => [w.date, w.type, w.km, w.sec].join('|');
@@ -1854,7 +1856,9 @@ $('#file').addEventListener('change', async (e) => {
     const t = await f.text(); let raw;
     if (/\.json$/i.test(f.name) || /^\s*[[{]/.test(t)) { const j = JSON.parse(t); raw = Array.isArray(j) ? j : j.workouts || j.activities; } else raw = parseCSV(t);
     if (!Array.isArray(raw) || !raw.length) throw new Error('empty');
-    absorb(raw);
+    const kind = raw[0] && stravaCsvKind(Object.keys(raw[0]));
+    if (kind) msg(importActivities(raw, kind));   // a Strava or Garmin export dropped on the general importer
+    else absorb(raw);
   } catch { msg('Could not read that file. Use a CSV with a Date column, or a JSON array of workouts.'); }
 });
 // The sample-log loader was removed: no sample data ships with the app, and #empty text is static.
@@ -4731,6 +4735,7 @@ function countUp() {
 }
 
 /* ---------- Strava import: reads activities.csv from a Strava data export, in the browser ---------- */
+/*@pipe*/
 const STRAVA_TYPES = { run: 'Run', trailrun: 'Trail run', virtualrun: 'Virtual run', treadmillrun: 'Treadmill run', ride: 'Ride', virtualride: 'Ride', ebikeride: 'Ride', gravelride: 'Ride', mountainbikeride: 'Ride', swim: 'Swim', walk: 'Walk', hike: 'Hike' };
 function stravaType(t) {
   const k = String(t || '').toLowerCase().replace(/[^a-z]/g, '');
@@ -4741,24 +4746,55 @@ function stravaType(t) {
   if (/walk|hik/.test(k)) return 'Walk';
   return 'Workout';
 }
-// Strava writes dates as "Jan 5, 2024, 6:32:18 PM". Keep the local calendar date.
+// Strava exports carry their unit in the cell ("3.27 km", "600 m", "15 m"); read the number and its unit together.
+const parseQty = (v) => {
+  const m = String(v ?? '').trim().match(/^(-?\d+(?:[.,]\d+)?)\s*([a-zA-Z]+)?/);
+  return m ? { n: +m[1].replace(',', '.'), unit: (m[2] || '').toLowerCase() } : null;
+};
+const QTY_KM = { km: 1, kms: 1, kilometre: 1, kilometres: 1, kilometer: 1, kilometers: 1, m: 0.001, metre: 0.001, metres: 0.001, meter: 0.001, meters: 0.001, mi: 1.609344, mile: 1.609344, miles: 1.609344, ft: 0.0003048, feet: 0.0003048, yd: 0.0009144, yards: 0.0009144 };
+const QTY_M = { m: 1, metre: 1, metres: 1, meter: 1, meters: 1, km: 1000, mi: 1609.344, mile: 1609.344, miles: 1609.344, ft: 0.3048, feet: 0.3048, yd: 0.9144, yards: 0.9144 };
+const qtyKm = (v) => { const q = parseQty(v); return q ? q.n * (QTY_KM[q.unit] ?? 1) : null; };   // unitless reads as kilometres
+const qtyMi = (v) => { const q = parseQty(v); return q ? q.n * (q.unit in QTY_KM ? QTY_KM[q.unit] : 1.609344) : null; };   // unitless reads as miles
+const qtyMetres = (v) => { const q = parseQty(v); return q ? q.n * (QTY_M[q.unit] ?? 1) : null; };
+// Strava writes dates as "Jan 5, 2024, 6:32:18 PM", "Thu, 31/12/2026" or "2026-12-31". Keep the local calendar date.
 function stravaDate(v) {
   const s = String(v || '').trim();
   if (!s) return null;
   if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const ddmm = s.match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);   // day-first, as the weekday-prefixed date column uses
+  if (ddmm) return `${ddmm[3]}-${String(ddmm[2]).padStart(2, '0')}-${String(ddmm[1]).padStart(2, '0')}`;
   const d = new Date(s.replace(/\bat\b/gi, ' ').replace(/,/g, ' '));
-  return isNaN(d.getTime()) ? null : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return isNaN(d.getTime()) ? null : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
+// "25:19" is mm:ss, "1:17:27" is h:mm:ss, and a bare number is already seconds.
+function stravaClock(v) {
+  const s = String(v ?? '').trim();
+  if (!s) return 0;
+  if (s.includes(':')) { const p = s.split(':').map(Number); return p.some(isNaN) ? 0 : p.reduce((a, b) => a * 60 + b, 0); }
+  return isNaN(+s) ? 0 : +s;
+}
+const stravaNum = (v) => (v === undefined || v === '' || v === null || isNaN(+v) ? null : +v);
 // One workout in the app's own shape. The Strava activity id rides along in the notes, hidden everywhere they are shown.
 function stravaWorkout(o) {
   const date = stravaDate(o.date); if (!date) return null;
-  const k = num(o.km), s = num(o.sec);
+  const k = stravaNum(o.km), s = stravaNum(o.sec);
   const km = k && k > 0 ? +k.toFixed(2) : 0, sec = s && s > 0 ? Math.round(s) : 0;
   if (!km && !sec) return null;
   const type = stravaType(o.type), title = String(o.title || '').trim().slice(0, 120) || type;
   const tag = o.id ? `[strava://${String(o.id).replace(/[^\w]/g, '')}]` : '';
   const notes = [String(o.notes || '').trim().slice(0, 500), tag].filter(Boolean).join(' ');
-  return sane({ date, type, title, km, sec, pace: km > 0 && sec > 0 ? Math.round(sec / km) : null, hr: num(o.hr), elev: num(o.elev), notes, ts: Date.now() });
+  const w = { date, type, title, km, sec, pace: km > 0 && sec > 0 ? Math.round(sec / km) : null, hr: stravaNum(o.hr), elev: stravaNum(o.elev), notes, effort: '', rpe: null, feel: '', ts: Date.now() };
+  w.id = [w.date, w.type, w.km, w.sec].join('|');   // the same content id sane() builds, so imports dedupe
+  return w;
+}
+// Which importer an export's header belongs to: "strava", "garmin" or "" for a plain CSV.
+function stravaCsvKind(keys) {
+  const k = (keys || []).map((x) => String(x).toLowerCase().replace(/[^a-z0-9]/g, ''));
+  const has = (n) => k.includes(n);
+  if (['activityid', 'activitydate', 'activitytype', 'activityname'].filter(has).length >= 2) return 'strava';   // classic activities.csv
+  if (has('activityid') && has('sport') && has('time') && has('distance') && (has('dateyyyymmdd') || has('date'))) return 'strava';   // bulk-export training log
+  if (has('date') && has('activitytype') && has('time') && !has('timeseconds')) return 'garmin';   // Emric's own export has TimeSeconds
+  return '';
 }
 // activities.csv from a Strava export: one row per activity, distance in km or metres depending on the export.
 function stravaRows(rows) {
@@ -4779,25 +4815,27 @@ function stravaRows(rows) {
   const eKm = speedErr('km'), eM = speedErr('m');
   let metres;
   if (eKm !== null && eM !== null) metres = eM < eKm;
-  else { const ds = keyed.map((o) => +pick(o, 'distance')).filter((v) => v > 0).sort((a, b) => a - b); metres = ds.length ? ds[ds.length >> 1] > 60 : false; }
+  else { const ds = keyed.map((o) => { const q = parseQty(pick(o, 'distance')); return q && !q.unit ? q.n : NaN; }).filter((v) => v > 0).sort((a, b) => a - b); metres = ds.length ? ds[ds.length >> 1] > 60 : false; }
   const out = [];
   for (const o of keyed) {
-    const raw = +pick(o, 'distance');
+    const dRaw = pick(o, 'distance'), dq = parseQty(dRaw);
+    const km = dq ? (dq.unit ? qtyKm(dRaw) : (metres ? dq.n / 1000 : dq.n)) : 0;
     const w = stravaWorkout({
       id: pick(o, 'activityid', 'id'),
-      date: pick(o, 'activitydate', 'startdatelocal', 'startdate', 'date'),
-      type: pick(o, 'activitytype', 'sporttype', 'type'),
-      title: pick(o, 'activityname', 'name'),
-      km: isFinite(raw) && metres ? raw / 1000 : raw,
-      sec: +pick(o, 'movingtime', 'elapsedtime', 'time') || 0,
+      date: pick(o, 'dateyyyymmdd', 'activitydate', 'startdatelocal', 'startdate', 'date'),
+      type: pick(o, 'activitytype', 'sporttype', 'sport', 'type'),
+      title: pick(o, 'activityname', 'title', 'name'),
+      km,
+      sec: stravaClock(pick(o, 'movingtime', 'elapsedtime', 'time')),
       hr: pick(o, 'averageheartrate', 'avgheartrate', 'heartrate'),
-      elev: pick(o, 'elevationgain', 'elev'),
+      elev: qtyMetres(pick(o, 'elevationgain', 'totalelevationgain', 'elevation', 'elev')),
       notes: pick(o, 'activitydescription', 'activityprivatenote', 'description', 'notes'),
     });
     if (w) out.push(w);
   }
   return out;
 }
+/*@endpipe*/
 // Garmin Connect "Export CSV": Activity Type, Date, Title, Distance, Time, Avg HR, Total Ascent...
 // The distance column carries no unit, so the panel's km/miles choice decides how it is read.
 function garminRows(rows) {
@@ -4886,6 +4924,18 @@ $('#stravabtn').onclick = () => { stravaMsg(''); openStrava(true); };
 const stravaBtn2 = $('#stravabtn2');
 if (stravaBtn2) stravaBtn2.onclick = () => { stravaMsg(''); openStrava(true); };
 $('#stravaclose').onclick = () => openStrava(false);
+function importActivities(rows, kind) {
+  const from = kind === 'garmin' ? 'Garmin' : 'Strava';
+  const items = kind === 'garmin' ? garminRows(rows) : stravaRows(rows);
+  if (!items.length) throw new Error(`No activities with a date were found in that ${from} file.`);
+  const r = importWorkouts(items), dup = items.length - r.added;
+  const text = `${r.added} new activit${r.added === 1 ? 'y' : 'ies'} imported from ${from}${dup > 0 ? `, ${dup} already in your log` : ''}.`;
+  stravaMsg(text);
+  if (r.fresh.length) reconcile(r.fresh);
+  if (r.freshWs && r.freshWs.length) queueRecentConfirms(r.freshWs, from);
+  stampStrava();
+  return text;
+}
 async function importFile(f) {
   if (!f) return;
   stravaMsg(`Reading ${f.name}…`);
@@ -4893,23 +4943,13 @@ async function importFile(f) {
     const text = /\.zip$/i.test(f.name) ? await zipText(f, /(^|\/)activities\.csv$/i) : await f.text();
     const rows = parseCSV(text);
     if (!rows.length) throw new Error('That file had no rows in it.');
-    const keys = Object.keys(rows[0]).map((k) => k.toLowerCase().replace(/[^a-z0-9]/g, ''));
-    const hasKey = (n) => keys.includes(n);
-    const stravaish = ['activityid', 'activitydate', 'activitytype', 'activityname'].filter(hasKey).length >= 2;
-    // Garmin's export has a "Time" column; Emric's own export has "TimeSeconds" and must keep using absorb().
-    const garminish = !stravaish && hasKey('date') && hasKey('activitytype') && hasKey('time') && !hasKey('timeseconds');
-    if (!stravaish && !garminish) {   // some other CSV: use the normal importer
+    const kind = stravaCsvKind(Object.keys(rows[0]));
+    if (!kind) {   // some other CSV: use the normal importer
       absorb(rows);
       stravaMsg('That file did not look like a Strava or Garmin export, so it went in through the normal CSV import.');
       return;
     }
-    const from = garminish ? 'Garmin' : 'Strava', items = garminish ? garminRows(rows) : stravaRows(rows);
-    if (!items.length) throw new Error(`No activities with a date were found in that ${from} file.`);
-    const r = importWorkouts(items), dup = items.length - r.added;
-    stravaMsg(`${r.added} new activit${r.added === 1 ? 'y' : 'ies'} imported from ${from}${dup > 0 ? `, ${dup} already in your log` : ''}.`);
-    if (r.fresh.length) reconcile(r.fresh);
-    if (r.freshWs && r.freshWs.length) queueRecentConfirms(r.freshWs, from);
-    stampStrava();
+    importActivities(rows, kind);
   } catch (err2) { stravaMsg((err2 && err2.message) || 'Could not read that file.', true); }
 }
 // One importer, two buttons: Strava's ZIP and Garmin's CSV are told apart by their contents.
